@@ -58,7 +58,7 @@ class WardrobeItem {
     if (fallbackDefault != null && fallbackDefault.isNotEmpty) return fallbackDefault;
 
     final fallbackM = modelPaths['M'];
-    if (!(fallbackM != null )&& fallbackM.isNotEmpty) return fallbackM;
+    if (fallbackM != null && fallbackM.isNotEmpty) return fallbackM;
 
     // Last resort: return first non-empty path from any size
     for (final path in modelPaths.values) {

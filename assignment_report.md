@@ -4,12 +4,10 @@
 **Semester:** Spring Semester 2025 • Final Year Project Evaluation Series
 
 **Group Information**
-- **FYP Group ID:** [Your Group ID]
 - **FYP Title:** GroomU - Virtual Try-On and Styling Platform
-- **Member 1 (ID):** [Member 1 Name] ([ID])
-- **Member 2 (ID):** [Member 2 Name] ([ID])
-- **Member 3 (ID):** [Member 3 Name] ([ID])
-- **Supervisor:** [Supervisor Name]
+- **Member 1 (ID):** Hassaan Ch (22F-3060)
+- **Member 2 (ID):** Jamal Rasool (22F8752)
+
 - **Tech Stack:** Flutter / Dart
 - **Target Module:** `lib/models/wardrobe_item_model.dart`
 
