@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mutations version="1.0">
+  <files>
+    <file>lib/models/wardrobe_item_model.dart</file>
+  </files>
+  <commands>
+    <command>flutter test test/models/wardrobe_item_model_test.dart</command>
+  </commands>
+  <exclude>
+    <token begin="//" end="\n"/>
+    <token begin="export &apos;" end="&apos;;"/>
+    <token begin="import &apos;" end="&apos;;"/>
+    <token begin="export &quot;" end="&quot;;"/>
+    <token begin="import &quot;" end="&quot;;"/>
+    <regex pattern="/[*].*?[*]/" dotAll="true"/>
+    <regex pattern="[\s]for[\s]*\(.*?\)[\s]*{" dotAll="true"/>
+    <regex pattern="[\s]while[\s]*\(.*?\)[\s]*{.*?}" dotAll="true"/>
+  </exclude>
+</mutations>

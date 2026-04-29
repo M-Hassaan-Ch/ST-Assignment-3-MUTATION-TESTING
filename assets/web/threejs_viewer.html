@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, user-scalable=no"
+    />
+    <title>GroomU 3D Viewer</title>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+      #loading {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        color: #888;
+        font-family: sans-serif;
+        font-size: 14px;
+        display: none;
+      }
+      #loading.active {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="loading" class="active">Loading model...</div>
+
+    <!-- Three.js and GLTFLoader from CDN -->
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        }
+      }
+    </script>
+
+    <script type="module">
+      import * as THREE from "three";
+      import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+      import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+      // ─── Scene Setup ──────────────────────────────────────────────────
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0xffffff);
+
+      const camera = new THREE.PerspectiveCamera(
+        30,
+        window.innerWidth / window.innerHeight,
+        0.01,
+        100,
+      );
+      // Will be repositioned after model loads
+      camera.position.set(0, 1.2, 4.0);
+
+      const renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: false,
+      });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.2;
+      document.body.appendChild(renderer.domElement);
+
+      // ─── Lighting ─────────────────────────────────────────────────────
+      const ambientLight = new THREE.AmbientLight(0xffffff, 1.0);
+      scene.add(ambientLight);
+
+      const dirLight = new THREE.DirectionalLight(0xffffff, 1.5);
+      dirLight.position.set(3, 5, 4);
+      scene.add(dirLight);
+
+      const fillLight = new THREE.DirectionalLight(0xffffff, 0.6);
+      fillLight.position.set(-3, 3, -2);
+      scene.add(fillLight);
+
+      const rimLight = new THREE.DirectionalLight(0xffffff, 0.3);
+      rimLight.position.set(0, 2, -4);
+      scene.add(rimLight);
+
+      // ─── Controls ─────────────────────────────────────────────────────
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.08;
+      controls.enablePan = false;
+      controls.enableZoom = false;
+      controls.minPolarAngle = Math.PI * 0.2;
+      controls.maxPolarAngle = Math.PI * 0.85;
+      controls.target.set(0, 0, 0);
+      controls.update();
+
+      let autoRotate = false;
+      let autoRotateSpeed = 0.004;
+
+      // ─────────────────────────────────────────────────────────────────
+      // TUNING CONSTANTS — Change these to adjust the view:
+      //
+      //  PADDING  — How much space around the model.
+      //             1.0 = model fills entire screen height
+      //             1.1 = 10% padding (recommended)
+      //             1.3 = 30% padding (more breathing room)
+      //
+      //  VERTICAL_OFFSET — Shift the camera target up/down.
+      //             0   = exact center of model
+      //             0.1 = slightly above center (shows more torso)
+      //            -0.1 = slightly below center
+      // ─────────────────────────────────────────────────────────────────
+      const PADDING = 1.2;
+      const VERTICAL_OFFSET = 0;
+
+      // ─── State ────────────────────────────────────────────────────────
+      const gltfLoader = new GLTFLoader();
+      let bodyGroup = null; // A THREE.Group that holds body + items for unified rotation
+      let bodySkeleton = null; // Reference skeleton from the body
+      let bodyBones = {}; // Map of boneName -> bone
+      let bodyRootBone = null; // The root bone of the body armature
+      let bodyBindMatrix = null; // Bind matrix from body's skinned mesh
+      let bodyLoaded = false; // Whether the body model has finished loading
+      let modelCenter = new THREE.Vector3(); // Center of the body for rotation pivot
+      const loadedItems = {}; // Map of itemId -> { meshes }
+      const pendingRetarget = []; // Items that loaded before the body
+      const loadingEl = document.getElementById("loading");
+
+      // ─── Helper: Retarget a single SkinnedMesh to the body skeleton ─
+      function retargetSkinnedMesh(child) {
+        const itemBones = child.skeleton.bones;
+        const newBones = [];
+        const newBoneInverses = [];
+        let matched = 0;
+        let unmatched = 0;
+
+        for (let i = 0; i < itemBones.length; i++) {
+          const itemBone = itemBones[i];
+          const bodyBone = bodyBones[itemBone.name];
+
+          if (bodyBone) {
+            newBones.push(bodyBone);
+            const bodyIdx = bodySkeleton.bones.indexOf(bodyBone);
+            if (bodyIdx >= 0) {
+              newBoneInverses.push(bodySkeleton.boneInverses[bodyIdx].clone());
+            } else {
+              newBoneInverses.push(child.skeleton.boneInverses[i].clone());
+            }
+            matched++;
+          } else {
+            newBones.push(itemBone);
+            newBoneInverses.push(child.skeleton.boneInverses[i].clone());
+            unmatched++;
+            console.warn(`[GroomU] Bone "${itemBone.name}" not found in body`);
+          }
+        }
+
+        console.log(`[GroomU] Mesh "${child.name}": ${matched} mapped, ${unmatched} unmatched (item: ${itemBones.length}, body: ${bodySkeleton.bones.length})`);
+
+        const newSkeleton = new THREE.Skeleton(newBones, newBoneInverses);
+        child.skeleton = newSkeleton;
+      }
+
+      // ─── Helper: Fix materials to be opaque and double-sided ──────
+      function fixMaterials(object) {
+        object.traverse((child) => {
+          if (child.isMesh && child.material) {
+            const materials = Array.isArray(child.material)
+              ? child.material
+              : [child.material];
+
+            for (const mat of materials) {
+              mat.side = THREE.DoubleSide;
+              mat.transparent = false;
+              mat.opacity = 1.0;
+              mat.alphaTest = 0;
+              mat.depthWrite = true;
+              mat.depthTest = true;
+
+              // Force opaque rendering for any alpha mode
+              if (mat.alphaMap) {
+                mat.alphaMap = null;
+              }
+              mat.needsUpdate = true;
+            }
+          }
+        });
+      }
+
+      // ─── Helper: Center camera and fill viewport with model ───────
+      function centerCameraOnModel(object) {
+        const box = new THREE.Box3().setFromObject(object);
+        const center = box.getCenter(new THREE.Vector3());
+        const size = box.getSize(new THREE.Vector3());
+
+        // Store model center for rotation pivot
+        modelCenter.copy(center);
+
+        // Shift the bodyGroup so the model center is at world origin.
+        // This makes rotation happen around the model's center.
+        bodyGroup.position.set(-center.x, -center.y, -center.z);
+
+        // The orbit target is now at world origin (where the model center is)
+        const target = new THREE.Vector3(0, VERTICAL_OFFSET, 0);
+        controls.target.copy(target);
+
+        // Calculate camera distance to fit model in viewport.
+        const aspect = camera.aspect;
+        const fovRad = camera.fov * (Math.PI / 180);
+
+        let cameraDistance;
+        if (aspect < 1) {
+          // Portrait: fit by height — use vertical FOV
+          cameraDistance = (size.y * PADDING) / 2 / Math.tan(fovRad / 2);
+        } else {
+          // Landscape: fit by width — use horizontal FOV
+          const hFov = 2 * Math.atan(Math.tan(fovRad / 2) * aspect);
+          cameraDistance = (size.x * PADDING) / 2 / Math.tan(hFov / 2);
+        }
+
+        camera.position.set(0, VERTICAL_OFFSET, cameraDistance);
+        camera.lookAt(target);
+
+        // Update near/far planes
+        camera.near = cameraDistance / 100;
+        camera.far = cameraDistance * 100;
+        camera.updateProjectionMatrix();
+
+        controls.update();
+      }
+
+      // ─── Helper: Extract skeleton and bones from a model ──────────
+      function extractSkeleton(rootObject) {
+        let skeleton = null;
+        const bones = {};
+        let rootBone = null;
+        let bindMatrix = null;
+
+        rootObject.traverse((child) => {
+          if (child.isSkinnedMesh && child.skeleton) {
+            skeleton = child.skeleton;
+            bindMatrix = child.bindMatrix.clone();
+          }
+          if (child.isBone) {
+            bones[child.name] = child;
+            // The root bone typically has no parent bone
+            if (!child.parent || !child.parent.isBone) {
+              if (!rootBone) rootBone = child;
+            }
+          }
+        });
+
+        return { skeleton, bones, rootBone, bindMatrix };
+      }
+
+      // ─── API: Load Base Body Model ───────────────────────────────────
+      window.loadBaseModel = function (url) {
+        loadingEl.classList.add("active");
+
+        // Remove existing body group
+        if (bodyGroup) {
+          scene.remove(bodyGroup);
+          bodyGroup = null;
+          bodySkeleton = null;
+          bodyBones = {};
+          bodyRootBone = null;
+          bodyBindMatrix = null;
+        }
+
+        gltfLoader.load(
+          url,
+          (gltf) => {
+            // Create a group for unified rotation (body + all items)
+            bodyGroup = new THREE.Group();
+
+            const bodyScene = gltf.scene;
+
+            // Fix materials
+            fixMaterials(bodyScene);
+
+            // Extract skeleton
+            const extracted = extractSkeleton(bodyScene);
+            bodySkeleton = extracted.skeleton;
+            bodyBones = extracted.bones;
+            bodyRootBone = extracted.rootBone;
+            bodyBindMatrix = extracted.bindMatrix;
+
+            console.log(`[GroomU] Body loaded. Bones: ${Object.keys(bodyBones).length}`);
+            console.log(`[GroomU] Body bone names: ${Object.keys(bodyBones).join(', ')}`);
+
+            bodyGroup.add(bodyScene);
+            scene.add(bodyGroup);
+
+            // Auto-center camera on the model
+            centerCameraOnModel(bodyGroup);
+
+            bodyLoaded = true;
+
+            // Retarget any items that loaded before the body
+            if (pendingRetarget.length > 0) {
+              console.log(`[GroomU] Retargeting ${pendingRetarget.length} pending items...`);
+              for (const pending of pendingRetarget) {
+                pending.meshes.forEach((child) => retargetSkinnedMesh(child));
+                console.log(`[GroomU] Retargeted pending item: ${pending.itemId}`);
+              }
+              pendingRetarget.length = 0; // Clear the queue
+            }
+
+            loadingEl.classList.remove("active");
+
+            // Notify Flutter
+            try {
+              FlutterChannel.postMessage(
+                JSON.stringify({
+                  type: "baseModelLoaded",
+                  success: true,
+                  boneCount: Object.keys(bodyBones).length,
+                  boneNames: Object.keys(bodyBones),
+                }),
+              );
+            } catch (e) {}
+          },
+          undefined,
+          (error) => {
+            console.error("Error loading base model:", error);
+            loadingEl.classList.remove("active");
+            try {
+              FlutterChannel.postMessage(
+                JSON.stringify({
+                  type: "baseModelLoaded",
+                  success: false,
+                  error: error.message || "Unknown error",
+                }),
+              );
+            } catch (e) {}
+          },
+        );
+      };
+
+      // ─── API: Load Wardrobe Item ─────────────────────────────────────
+      // Uses skeleton sharing: item's SkinnedMeshes directly use the
+      // body's skeleton. This is simpler and avoids bind matrix mismatches.
+      window.loadItem = function (itemId, url) {
+        // If already loaded, just show it
+        if (loadedItems[itemId]) {
+          window.showItem(itemId);
+          return;
+        }
+
+        console.log(`[GroomU] Loading item: ${itemId} from ${url}`);
+
+        gltfLoader.load(
+          url,
+          (gltf) => {
+            const itemScene = gltf.scene;
+            const processedMeshes = [];
+            let skinnedMeshCount = 0;
+            let regularMeshCount = 0;
+            let boneCount = 0;
+
+            // Fix materials on the item
+            fixMaterials(itemScene);
+
+            // Count what we have
+            itemScene.traverse((child) => {
+              if (child.isSkinnedMesh) skinnedMeshCount++;
+              else if (child.isMesh) regularMeshCount++;
+              if (child.isBone) boneCount++;
+            });
+
+            console.log(`[GroomU] Item ${itemId}: ${skinnedMeshCount} skinned, ${regularMeshCount} regular, ${boneCount} bones`);
+
+            // Collect skinned meshes for retargeting
+            const skinnedMeshes = [];
+            itemScene.traverse((child) => {
+              if (child.isSkinnedMesh && child.skeleton) {
+                skinnedMeshes.push(child);
+                processedMeshes.push(child);
+              } else if (child.isMesh && !child.isSkinnedMesh) {
+                child.visible = true;
+                console.log(`[GroomU] Regular mesh: "${child.name}"`);
+              }
+            });
+
+            // Retarget now if body is loaded, otherwise queue for later
+            if (bodyLoaded && bodySkeleton) {
+              for (const mesh of skinnedMeshes) {
+                retargetSkinnedMesh(mesh);
+              }
+            } else if (skinnedMeshes.length > 0) {
+              console.log(`[GroomU] Body not loaded yet — queuing ${itemId} for retargeting`);
+              pendingRetarget.push({ itemId, meshes: skinnedMeshes });
+            }
+
+            // Ensure everything is visible and not culled
+            itemScene.visible = true;
+            itemScene.traverse((child) => {
+              if (child.isMesh) {
+                child.frustumCulled = false;
+              }
+            });
+
+            // Add to bodyGroup so it rotates together
+            if (bodyGroup) {
+              bodyGroup.add(itemScene);
+            } else {
+              scene.add(itemScene);
+            }
+
+            loadedItems[itemId] = {
+              scene: itemScene,
+              meshes: processedMeshes,
+            };
+
+            console.log(`[GroomU] Item ${itemId} loaded successfully`);
+
+            try {
+              FlutterChannel.postMessage(
+                JSON.stringify({
+                  type: "itemLoaded",
+                  itemId: itemId,
+                  success: true,
+                  skinnedMeshCount: skinnedMeshCount,
+                  regularMeshCount: regularMeshCount,
+                  boneCount: boneCount,
+                }),
+              );
+            } catch (e) {}
+          },
+          (progress) => {
+            if (progress.total > 0) {
+              const pct = Math.round((progress.loaded / progress.total) * 100);
+              console.log(`[GroomU] Loading ${itemId}: ${pct}%`);
+            }
+          },
+          (error) => {
+            console.error(`[GroomU] Error loading item ${itemId}:`, error);
+            try {
+              FlutterChannel.postMessage(
+                JSON.stringify({
+                  type: "itemLoaded",
+                  itemId: itemId,
+                  success: false,
+                  error: error.message || "Unknown error",
+                }),
+              );
+            } catch (e) {}
+          },
+        );
+      };
+
+      // ─── API: Show Item ──────────────────────────────────────────────
+      window.showItem = function (itemId) {
+        const item = loadedItems[itemId];
+        if (item) {
+          item.scene.visible = true;
+        }
+      };
+
+      // ─── API: Hide Item ──────────────────────────────────────────────
+      window.hideItem = function (itemId) {
+        const item = loadedItems[itemId];
+        if (item) {
+          item.scene.visible = false;
+        }
+      };
+
+      // ─── API: Remove Item ────────────────────────────────────────────
+      window.removeItem = function (itemId) {
+        const item = loadedItems[itemId];
+        if (item) {
+          if (bodyGroup) {
+            bodyGroup.remove(item.scene);
+          } else {
+            scene.remove(item.scene);
+          }
+          // Dispose geometry and materials
+          item.scene.traverse((child) => {
+            if (child.isMesh) {
+              child.geometry?.dispose();
+              if (child.material) {
+                if (Array.isArray(child.material)) {
+                  child.material.forEach((m) => m.dispose());
+                } else {
+                  child.material.dispose();
+                }
+              }
+            }
+          });
+          delete loadedItems[itemId];
+        }
+      };
+
+      // ─── API: Remove All Items ───────────────────────────────────────
+      window.removeAllItems = function () {
+        for (const id of Object.keys(loadedItems)) {
+          window.removeItem(id);
+        }
+      };
+
+      // ─── API: Set Background Color ──────────────────────────────────
+      window.setBackgroundColor = function (hexColor) {
+        scene.background = new THREE.Color(hexColor);
+      };
+
+      // ─── API: Set Auto Rotate ────────────────────────────────────────
+      window.setAutoRotate = function (enabled) {
+        autoRotate = enabled;
+      };
+
+      // ─── API: Check if item is loaded ────────────────────────────────
+      window.isItemLoaded = function (itemId) {
+        return !!loadedItems[itemId];
+      };
+
+      // ─── Animation Loop ──────────────────────────────────────────────
+      function animate() {
+        requestAnimationFrame(animate);
+
+        if (autoRotate && bodyGroup) {
+          // Rotate the entire group (body + all items together)
+          bodyGroup.rotation.y += autoRotateSpeed;
+        }
+
+        controls.update();
+        renderer.render(scene, camera);
+      }
+
+      animate();
+
+      // ─── Resize Handler ──────────────────────────────────────────────
+      window.addEventListener("resize", () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+    </script>
+  </body>
+</html>
